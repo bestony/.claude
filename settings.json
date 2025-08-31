@@ -4,7 +4,7 @@
       "Bash(python:*)",
       "Bash(uv run:*)",
       "Bash(git add:*)",
-      "Bash(export *)",
+      "Bash(export:*)",
       "Bash(find:*)",
       "Bash(make:*)",
       "Bash(just:*)"

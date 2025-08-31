@@ -1,4 +1,9 @@
 .DS_Store
 .encryption_key
-ide/38924.lock
+ide/*
 settings.local.json
+projects/*
+shell-snapshots/*
+todos/*
+statsig/*
+.update.lock
