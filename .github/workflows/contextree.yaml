@@ -1,0 +1,479 @@
+name: Context Tree Sync (Codex PR)
+
+on:
+  pull_request:
+    types: [closed]
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      source_ref:
+        description: "Source repo ref to inspect (branch, tag, or SHA)"
+        required: false
+        default: main
+      source_base_sha:
+        description: "Optional base SHA for the source diff range"
+        required: false
+      tree_repo:
+        description: "Optional target tree repo override (owner/repo)"
+        required: false
+
+concurrency:
+  group: context-tree-sync-${{ github.repository }}-${{ github.event_name == 'pull_request' && github.event.pull_request.merge_commit_sha || github.event_name == 'workflow_dispatch' && format('manual-{0}-{1}', inputs.source_ref || github.sha, inputs.source_base_sha || github.run_id) || github.sha }}
+  cancel-in-progress: false
+
+jobs:
+  sync_context_tree:
+    if: ${{ github.event_name != 'pull_request' || github.event.pull_request.merged == true }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+      pull-requests: write
+    env:
+      SOURCE_REPO_DIR: source-repo
+      TREE_REPO_DIR: tree-repo
+      CONFIGURED_TREE_REPO: bestony/2019-grank-report
+      MANUAL_TREE_REPO: ${{ inputs.tree_repo }}
+      MANUAL_SOURCE_REF: ${{ inputs.source_ref }}
+      MANUAL_SOURCE_BASE_SHA: ${{ inputs.source_base_sha }}
+      HAS_TREE_TOKEN: ${{ secrets.CONTEXT_TREE_SYNC_GITHUB_TOKEN != '' && 'true' || 'false' }}
+      GH_TOKEN: ${{ secrets.CONTEXT_TREE_SYNC_GITHUB_TOKEN != '' && secrets.CONTEXT_TREE_SYNC_GITHUB_TOKEN || github.token }}
+      PR_NUMBER: ${{ github.event.pull_request.number }}
+      PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+      PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+      PR_BASE_REF: ${{ github.event.pull_request.base.ref }}
+      PR_MERGE_SHA: ${{ github.event.pull_request.merge_commit_sha }}
+      PUSH_BEFORE: ${{ github.event.before }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout source repository
+        uses: actions/checkout@v5
+        with:
+          path: ${{ env.SOURCE_REPO_DIR }}
+          fetch-depth: 0
+          persist-credentials: false
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.merge_commit_sha || github.event_name == 'workflow_dispatch' && inputs.source_ref || github.sha }}
+
+      - name: Resolve target repo and sync metadata
+        id: prep
+        run: |
+          set -euo pipefail
+
+          detect_tree_repo_from_source_config() {
+            python3 - <<'PY'
+          import json
+          from pathlib import Path
+          from urllib.parse import urlparse
+
+          config_path = Path("source-repo/.first-tree/source.json")
+          if not config_path.exists():
+              raise SystemExit(0)
+
+          try:
+              data = json.loads(config_path.read_text())
+          except Exception:
+              raise SystemExit(0)
+
+          remote_url = str(((data.get("tree") or {}).get("remoteUrl") or "")).strip()
+          if not remote_url:
+              raise SystemExit(0)
+
+          path = ""
+          if remote_url.startswith("git@"):
+              _, _, remainder = remote_url.partition(":")
+              path = remainder
+          else:
+              path = urlparse(remote_url).path.lstrip("/")
+
+          if path.endswith(".git"):
+              path = path[:-4]
+
+          parts = [part for part in path.split("/") if part]
+          if len(parts) >= 2:
+              print(f"{parts[0]}/{parts[1]}")
+          PY
+          }
+
+          repo_slug() {
+            printf '%s' "$1" \
+              | tr '[:upper:]/' '[:lower:]-' \
+              | sed -E 's/[^a-z0-9._-]+/-/g; s/-+/-/g; s/^-+//; s/-+$//'
+          }
+
+          tree_repo="${MANUAL_TREE_REPO:-${CONFIGURED_TREE_REPO:-}}"
+          if [ -z "$tree_repo" ]; then
+            tree_repo="$(detect_tree_repo_from_source_config || true)"
+          fi
+          if [ -z "$tree_repo" ]; then
+            tree_repo="$GITHUB_REPOSITORY"
+          fi
+
+          if [ "$tree_repo" != "$GITHUB_REPOSITORY" ] && [ "${HAS_TREE_TOKEN}" != "true" ]; then
+            echo "::error::Set secrets.CONTEXT_TREE_SYNC_GITHUB_TOKEN to a token that can push branches and open pull requests in ${tree_repo}."
+            exit 1
+          fi
+
+          source_slug="$(repo_slug "$GITHUB_REPOSITORY")"
+          repo_url="https://github.com/$GITHUB_REPOSITORY"
+
+          if [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
+            trigger_sha="${PR_MERGE_SHA:-$GITHUB_SHA}"
+            source_base_sha="$PR_BASE_SHA"
+            source_head_sha="$PR_HEAD_SHA"
+            source_range="${source_base_sha}..${source_head_sha}"
+            event_label="merged pull request"
+            pr_title="chore(context-tree): sync from ${source_slug} PR #${PR_NUMBER}"
+            source_ref_url="${repo_url}/pull/${PR_NUMBER}"
+          elif [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
+            trigger_sha="$(git -C "$SOURCE_REPO_DIR" rev-parse HEAD)"
+            source_head_sha="$trigger_sha"
+            source_base_sha="${MANUAL_SOURCE_BASE_SHA:-}"
+            if [ -z "$source_base_sha" ]; then
+              if git -C "$SOURCE_REPO_DIR" rev-parse "${source_head_sha}^" >/dev/null 2>&1; then
+                source_base_sha="$(git -C "$SOURCE_REPO_DIR" rev-parse "${source_head_sha}^")"
+                source_range="${source_base_sha}..${source_head_sha}"
+              else
+                source_range="${source_head_sha}"
+              fi
+            else
+              source_range="${source_base_sha}..${source_head_sha}"
+            fi
+            event_label="manual workflow dispatch"
+            pr_title="chore(context-tree): sync from ${source_slug}@${trigger_sha:0:8}"
+            source_ref_url="${repo_url}/commit/${trigger_sha}"
+          else
+            trigger_sha="$GITHUB_SHA"
+            source_head_sha="$GITHUB_SHA"
+            source_base_sha="${PUSH_BEFORE:-}"
+            if [ -z "$source_base_sha" ] || [[ "$source_base_sha" =~ ^0+$ ]]; then
+              source_base_sha=""
+              source_range="${source_head_sha}"
+            else
+              source_range="${source_base_sha}..${source_head_sha}"
+            fi
+            event_label="push to main"
+            pr_title="chore(context-tree): sync from ${source_slug}@${trigger_sha:0:8}"
+            source_ref_url="${repo_url}/commit/${trigger_sha}"
+          fi
+
+          sync_branch="context-tree-sync/${source_slug}-${trigger_sha:0:12}"
+
+          {
+            printf 'tree_repo=%s\n' "$tree_repo"
+            printf 'trigger_sha=%s\n' "$trigger_sha"
+            printf 'source_base_sha=%s\n' "$source_base_sha"
+            printf 'source_head_sha=%s\n' "$source_head_sha"
+            printf 'source_range=%s\n' "$source_range"
+            printf 'event_label=%s\n' "$event_label"
+            printf 'sync_branch=%s\n' "$sync_branch"
+            printf 'pr_title=%s\n' "$pr_title"
+            printf 'source_ref_url=%s\n' "$source_ref_url"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Prefetch pull request refs
+        if: ${{ github.event_name == 'pull_request' }}
+        run: |
+          set -euo pipefail
+          git -C "$SOURCE_REPO_DIR" fetch --no-tags origin "$PR_BASE_REF"
+          git -C "$SOURCE_REPO_DIR" fetch --no-tags origin "+refs/pull/${PR_NUMBER}/head:refs/remotes/pull/${PR_NUMBER}/head" || true
+          git -C "$SOURCE_REPO_DIR" fetch --no-tags origin "$PR_BASE_SHA" "$PR_HEAD_SHA" || true
+
+      - name: Checkout tree repository
+        uses: actions/checkout@v5
+        with:
+          repository: ${{ steps.prep.outputs.tree_repo }}
+          path: ${{ env.TREE_REPO_DIR }}
+          fetch-depth: 0
+          token: ${{ secrets.CONTEXT_TREE_SYNC_GITHUB_TOKEN != '' && secrets.CONTEXT_TREE_SYNC_GITHUB_TOKEN || github.token }}
+
+      - name: Resolve tree default branch
+        id: tree
+        run: |
+          set -euo pipefail
+          tree_base_branch="$(gh api "repos/${{ steps.prep.outputs.tree_repo }}" --jq .default_branch)"
+          printf 'tree_base_branch=%s\n' "$tree_base_branch" >> "$GITHUB_OUTPUT"
+
+      - name: Skip if sync PR already exists
+        id: existing_pr
+        run: |
+          set -euo pipefail
+          existing_url="$(gh pr list \
+            --repo "${{ steps.prep.outputs.tree_repo }}" \
+            --state open \
+            --head "${{ steps.prep.outputs.sync_branch }}" \
+            --json url \
+            --jq '.[0].url' || true)"
+
+          if [ -n "$existing_url" ] && [ "$existing_url" != "null" ]; then
+            echo "An open sync PR already exists: $existing_url"
+            {
+              printf 'skip=true\n'
+              printf 'existing_url=%s\n' "$existing_url"
+            } >> "$GITHUB_OUTPUT"
+          else
+            printf 'skip=false\n' >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Summarize source changes
+        if: ${{ steps.existing_pr.outputs.skip != 'true' }}
+        run: |
+          set -euo pipefail
+
+          changed_files="$GITHUB_WORKSPACE/source-changed-files.txt"
+          commit_log="$GITHUB_WORKSPACE/source-commit-log.txt"
+          diff_stat="$GITHUB_WORKSPACE/source-diff-stat.txt"
+
+          if [ -n "${{ steps.prep.outputs.source_base_sha }}" ]; then
+            git -C "$SOURCE_REPO_DIR" diff --name-only \
+              "${{ steps.prep.outputs.source_base_sha }}..${{ steps.prep.outputs.source_head_sha }}" > "$changed_files"
+            git -C "$SOURCE_REPO_DIR" diff --stat \
+              "${{ steps.prep.outputs.source_base_sha }}..${{ steps.prep.outputs.source_head_sha }}" > "$diff_stat"
+            git -C "$SOURCE_REPO_DIR" log --oneline --no-merges \
+              "${{ steps.prep.outputs.source_base_sha }}..${{ steps.prep.outputs.source_head_sha }}" > "$commit_log"
+          else
+            git -C "$SOURCE_REPO_DIR" show --pretty='' --name-only \
+              "${{ steps.prep.outputs.source_head_sha }}" > "$changed_files"
+            git -C "$SOURCE_REPO_DIR" show --stat --format=oneline \
+              "${{ steps.prep.outputs.source_head_sha }}" > "$diff_stat"
+            git -C "$SOURCE_REPO_DIR" log --oneline --max-count=20 \
+              "${{ steps.prep.outputs.source_head_sha }}" > "$commit_log"
+          fi
+
+          for file in "$changed_files" "$commit_log" "$diff_stat"; do
+            if [ ! -s "$file" ]; then
+              echo "(none)" > "$file"
+            fi
+          done
+
+      - name: Build Codex prompt
+        if: ${{ steps.existing_pr.outputs.skip != 'true' }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+
+          workspace = Path(os.environ["GITHUB_WORKSPACE"])
+          changed_files = workspace / "source-changed-files.txt"
+          commit_log = workspace / "source-commit-log.txt"
+          diff_stat = workspace / "source-diff-stat.txt"
+          prompt_path = workspace / "codex-sync-prompt.md"
+
+          def read_text(path: Path) -> str:
+              text = path.read_text() if path.exists() else "(missing)\n"
+              lines = text.splitlines()
+              trimmed = "\n".join(lines[:200]).strip()
+              if len(lines) > 200:
+                  trimmed += "\n... [truncated]"
+              return trimmed or "(none)"
+
+          source_range = os.environ["SOURCE_RANGE"]
+          pr_title = os.environ.get("SOURCE_PR_TITLE", "").strip()
+          pr_body = os.environ.get("SOURCE_PR_BODY", "").strip() or "(empty)"
+          is_pull_request = os.environ.get("GITHUB_EVENT_NAME") == "pull_request"
+
+          sections = [
+              "You are updating a Context Tree repository in response to a source repository change.",
+              "",
+              "Repositories:",
+              "- Editable tree repo: `.`",
+              "- Read-only source repo: `../source-repo`",
+              "",
+              "Trigger metadata:",
+              f"- Source repository: `{os.environ['GITHUB_REPOSITORY']}`",
+              f"- Tree repository: `{os.environ['TREE_REPO']}`",
+              f"- Trigger: {os.environ['EVENT_LABEL']}",
+              f"- Source reference: {os.environ['SOURCE_REF_URL']}",
+              f"- Source range: `{source_range}`",
+              f"- Trigger SHA: `{os.environ['TRIGGER_SHA']}`",
+          ]
+
+          if is_pull_request:
+              sections.extend(
+                  [
+                      f"- Pull request number: `#{os.environ['SOURCE_PR_NUMBER']}`",
+                      f"- Pull request title: {pr_title or '(empty)'}",
+                  ]
+              )
+
+          sections.extend(
+              [
+                  "",
+                  "Required workflow:",
+                  "1. Read the tree repo root `NODE.md` first.",
+                  "2. Read the relevant domain `NODE.md` files before editing any leaf nodes.",
+                  "3. Review only the source changes in this event. Do not perform a full tree rewrite.",
+                  "4. Treat `../source-repo` as read-only. Never modify files there.",
+                  "5. Edit only files in this tree repo.",
+                  "6. Capture durable context only: decisions, constraints, ownership, domain boundaries, or cross-domain relationships introduced or clarified by the source change.",
+                  "7. Prefer updating existing nodes when the tree already has a clear home for the information; create new nodes only when necessary.",
+                  "8. Keep changes narrowly scoped to this source delta. Do not rewrite unrelated nodes.",
+                  "9. Do not commit, push, open pull requests, or change git config. The workflow handles git operations after you finish.",
+                  "10. If the tree does not need an update, leave the working tree unchanged and say so clearly in your final message.",
+                  "",
+                  "Changed files:",
+                  read_text(changed_files),
+                  "",
+                  "Commit log:",
+                  read_text(commit_log),
+                  "",
+                  "Diff stat:",
+                  read_text(diff_stat),
+              ]
+          )
+
+          if is_pull_request:
+              sections[sections.index("Changed files:"):sections.index("Changed files:")] = [
+                  "Source PR body:",
+                  pr_body,
+                  "",
+              ]
+
+          prompt_path.write_text("\n".join(sections) + "\n")
+          PY
+        env:
+          TREE_REPO: ${{ steps.prep.outputs.tree_repo }}
+          TRIGGER_SHA: ${{ steps.prep.outputs.trigger_sha }}
+          SOURCE_RANGE: ${{ steps.prep.outputs.source_range }}
+          EVENT_LABEL: ${{ steps.prep.outputs.event_label }}
+          SOURCE_REF_URL: ${{ steps.prep.outputs.source_ref_url }}
+          SOURCE_PR_NUMBER: ${{ github.event.pull_request.number }}
+          SOURCE_PR_TITLE: ${{ github.event.pull_request.title }}
+          SOURCE_PR_BODY: ${{ github.event.pull_request.body }}
+
+      - name: Run Codex
+        if: ${{ steps.existing_pr.outputs.skip != 'true' }}
+        id: run_codex
+        uses: openai/codex-action@v1
+        with:
+          openai-api-key: ${{ secrets.OPENAI_API_KEY }}
+          working-directory: ${{ env.TREE_REPO_DIR }}
+          prompt-file: codex-sync-prompt.md
+          output-file: codex-final-message.txt
+          sandbox: workspace-write
+          safety-strategy: drop-sudo
+
+      - name: Verify source repository stayed read-only
+        if: ${{ steps.existing_pr.outputs.skip != 'true' }}
+        run: |
+          set -euo pipefail
+          if [ -n "$(git -C "$SOURCE_REPO_DIR" status --porcelain)" ]; then
+            echo "::error::Codex modified the source repository, which is not allowed."
+            git -C "$SOURCE_REPO_DIR" status --short
+            exit 1
+          fi
+
+      - name: Detect tree repo changes
+        if: ${{ steps.existing_pr.outputs.skip != 'true' }}
+        id: tree_changes
+        run: |
+          set -euo pipefail
+          if [ -n "$(git -C "$TREE_REPO_DIR" status --porcelain)" ]; then
+            printf 'changed=true\n' >> "$GITHUB_OUTPUT"
+            {
+              echo 'status<<EOF'
+              git -C "$TREE_REPO_DIR" status --short
+              echo 'EOF'
+            } >> "$GITHUB_OUTPUT"
+          else
+            printf 'changed=false\n' >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Commit and push tree update branch
+        if: ${{ steps.existing_pr.outputs.skip != 'true' && steps.tree_changes.outputs.changed == 'true' }}
+        run: |
+          set -euo pipefail
+          git -C "$TREE_REPO_DIR" checkout -b "${{ steps.prep.outputs.sync_branch }}"
+          git -C "$TREE_REPO_DIR" config user.name "github-actions[bot]"
+          git -C "$TREE_REPO_DIR" config user.email "github-actions[bot]@users.noreply.github.com"
+          git -C "$TREE_REPO_DIR" add -A
+          git -C "$TREE_REPO_DIR" diff --cached --quiet && exit 0
+          git -C "$TREE_REPO_DIR" commit -m "${{ steps.prep.outputs.pr_title }}"
+          git -C "$TREE_REPO_DIR" push --set-upstream origin "${{ steps.prep.outputs.sync_branch }}"
+
+      - name: Build tree sync PR body
+        if: ${{ steps.existing_pr.outputs.skip != 'true' && steps.tree_changes.outputs.changed == 'true' }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+
+          summary = (os.environ.get("CODEX_FINAL_MESSAGE") or "").strip()
+          if not summary:
+              output_path = Path(os.environ["GITHUB_WORKSPACE"]) / "codex-final-message.txt"
+              if output_path.exists():
+                  summary = output_path.read_text().strip()
+          if not summary:
+              summary = "Codex updated the tree repository without returning a final summary."
+          if len(summary) > 6000:
+              summary = summary[:6000].rstrip() + "\n...[truncated]"
+
+          lines = [
+              "## Context Tree Sync",
+              "",
+              f"- Source repo: [{os.environ['GITHUB_REPOSITORY']}](https://github.com/{os.environ['GITHUB_REPOSITORY']})",
+              f"- Tree repo: [{os.environ['TREE_REPO']}](https://github.com/{os.environ['TREE_REPO']})",
+              f"- Trigger: {os.environ['EVENT_LABEL']}",
+              f"- Source reference: {os.environ['SOURCE_REF_URL']}",
+              f"- Source range: `{os.environ['SOURCE_RANGE']}`",
+              f"- Generated branch: `{os.environ['SYNC_BRANCH']}`",
+              "",
+              "## Codex summary",
+              "",
+              summary,
+              "",
+              "## Notes",
+              "",
+              "- This PR syncs only the context delta for the source change above.",
+              "- The source repository was treated as read-only during generation.",
+          ]
+
+          (Path(os.environ["GITHUB_WORKSPACE"]) / "tree-sync-pr-body.md").write_text(
+              "\n".join(lines) + "\n"
+          )
+          PY
+        env:
+          CODEX_FINAL_MESSAGE: ${{ steps.run_codex.outputs.final-message }}
+          TREE_REPO: ${{ steps.prep.outputs.tree_repo }}
+          EVENT_LABEL: ${{ steps.prep.outputs.event_label }}
+          SOURCE_REF_URL: ${{ steps.prep.outputs.source_ref_url }}
+          SOURCE_RANGE: ${{ steps.prep.outputs.source_range }}
+          SYNC_BRANCH: ${{ steps.prep.outputs.sync_branch }}
+
+      - name: Create tree sync pull request
+        if: ${{ steps.existing_pr.outputs.skip != 'true' && steps.tree_changes.outputs.changed == 'true' }}
+        id: create_pr
+        run: |
+          set -euo pipefail
+          pr_url="$(gh pr create \
+            --repo "${{ steps.prep.outputs.tree_repo }}" \
+            --base "${{ steps.tree.outputs.tree_base_branch }}" \
+            --head "${{ steps.prep.outputs.sync_branch }}" \
+            --title "${{ steps.prep.outputs.pr_title }}" \
+            --body-file "$GITHUB_WORKSPACE/tree-sync-pr-body.md")"
+          printf 'url=%s\n' "$pr_url" >> "$GITHUB_OUTPUT"
+
+      - name: Write job summary
+        if: always()
+        run: |
+          set -euo pipefail
+          {
+            echo "## Context Tree Sync"
+            echo
+            echo "- Source repo: \`$GITHUB_REPOSITORY\`"
+            echo "- Tree repo: \`${{ steps.prep.outputs.tree_repo || github.repository }}\`"
+            echo "- Trigger: ${{ steps.prep.outputs.event_label || github.event_name }}"
+            if [ "${{ steps.existing_pr.outputs.skip }}" = "true" ]; then
+              echo "- Result: skipped, existing PR already open"
+              echo "- Existing PR: ${{ steps.existing_pr.outputs.existing_url }}"
+            elif [ "${{ steps.tree_changes.outputs.changed }}" = "true" ]; then
+              echo "- Result: opened sync PR"
+              echo "- PR: ${{ steps.create_pr.outputs.url }}"
+            else
+              echo "- Result: no tree changes needed"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
